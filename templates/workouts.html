@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <meta name="description" content="Manage your FitTrack workouts">
+
+    <title>FitTrack | Workouts</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link rel="stylesheet" href="/style.css">
+    <script src="/script.js" defer></script>
+</head>
+
+<body>
+
+<div class="app-layout">
+
+    <!-- SIDEBAR -->
+    <aside class="sidebar" id="sidebar">
+
+        <div class="sidebar-logo">
+            <h2>FitTrack</h2>
+            <p>FITNESS MANAGEMENT</p>
+        </div>
+
+        <ul class="sidebar-menu">
+
+            <li>
+                <button
+                    type="button"
+                    onclick="window.location.href='/dashboard'">
+                    🏠 Dashboard
+                </button>
+            </li>
+
+            <li>
+                <button
+                    type="button"
+                    class="active"
+                    onclick="window.location.href='/workouts'"
+                    aria-current="page">
+                    💪 Workouts
+                </button>
+            </li>
+
+            <li>
+                <button
+                    type="button"
+                    onclick="window.location.href='/calculators'">
+                    🧮 Calculators
+                </button>
+            </li>
+
+        </ul>
+
+        <div class="sidebar-bottom">
+
+            <button
+                type="button"
+                class="logout-button"
+                id="logoutButton">
+                Logout
+            </button>
+
+        </div>
+
+    </aside>
+
+    <!-- MOBILE OVERLAY -->
+    <div
+        class="sidebar-overlay"
+        id="sidebarOverlay"
+        onclick="toggleSidebar()">
+    </div>
+
+    <!-- MAIN CONTENT -->
+    <main class="main-content">
+
+        <!-- HEADER -->
+        <header class="top-header">
+
+            <div>
+
+                <button
+                    type="button"
+                    class="mobile-menu"
+                    onclick="toggleSidebar()"
+                    aria-label="Toggle navigation">
+                    ☰
+                </button>
+
+                <h1>My Workouts</h1>
+
+                <p>
+                    Track and manage your fitness activities.
+                </p>
+
+            </div>
+
+            <div class="user-profile">
+
+                <div class="user-avatar" id="userAvatar">
+                    U
+                </div>
+
+                <span
+                    class="username-display"
+                    id="usernameDisplay">
+                    User
+                </span>
+
+            </div>
+
+        </header>
+
+        <!-- WORKOUT FORM -->
+        <section class="card">
+
+            <div class="card-header">
+
+                <div>
+                    <h2 id="workoutFormTitle">Add New Workout</h2>
+
+                    <p>
+                        Record your latest exercise activity.
+                    </p>
+                </div>
+
+            </div>
+
+            <form id="workoutForm">
+
+                <!-- Hidden ID for editing -->
+                <input
+                    type="hidden"
+                    id="workoutId"
+                    name="workoutId">
+
+                <div class="input-row">
+
+                    <!-- EXERCISE -->
+                    <div class="form-group">
+
+                        <label for="exercise">
+                            Exercise Name
+                        </label>
+
+                        <input
+                            type="text"
+                            id="exercise"
+                            name="exercise"
+                            placeholder="Example: Running"
+                            maxlength="100"
+                            required>
+
+                    </div>
+
+                    <!-- DURATION -->
+                    <div class="form-group">
+
+                        <label for="duration">
+                            Duration (minutes)
+                        </label>
+
+                        <input
+                            type="number"
+                            id="duration"
+                            name="duration"
+                            placeholder="Example: 30"
+                            min="1"
+                            max="1440"
+                            step="1"
+                            required>
+
+                    </div>
+
+                </div>
+
+                <div class="input-row">
+
+                    <!-- CALORIES -->
+                    <div class="form-group">
+
+                        <label for="calories">
+                            Calories Burned
+                        </label>
+
+                        <input
+                            type="number"
+                            id="calories"
+                            name="calories"
+                            placeholder="Example: 250"
+                            min="0"
+                            max="100000"
+                            step="1"
+                            required>
+
+                    </div>
+
+                    <!-- DATE -->
+                    <div class="form-group">
+
+                        <label for="workoutDate">
+                            Workout Date
+                        </label>
+
+                        <input
+                            type="date"
+                            id="workoutDate"
+                            name="date"
+                            required>
+
+                    </div>
+
+                </div>
+
+                <!-- FORM BUTTONS -->
+                <div class="table-actions">
+
+                    <button
+                        type="submit"
+                        class="btn btn-primary"
+                        id="saveWorkoutButton">
+                        Add Workout
+                    </button>
+
+                    <button
+                        type="button"
+                        class="btn btn-secondary"
+                        id="cancelEditButton"
+                        style="display: none;">
+                        Cancel Edit
+                    </button>
+
+                </div>
+
+            </form>
+
+        </section>
+
+        <!-- WORKOUT RECORDS -->
+        <section class="card">
+
+            <div class="card-header">
+
+                <div>
+                    <h2>Workout History</h2>
+
+                    <p>
+                        View and manage your recorded workouts.
+                    </p>
+                </div>
+
+                <button
+                    type="button"
+                    class="btn btn-secondary"
+                    id="refreshWorkoutsButton">
+                    ↻ Refresh
+                </button>
+
+            </div>
+
+            <!-- TABLE -->
+            <div class="table-container">
+
+                <table>
+
+                    <thead>
+
+                        <tr>
+                            <th>Exercise</th>
+                            <th>Duration</th>
+                            <th>Calories</th>
+                            <th>Date</th>
+                            <th>Actions</th>
+                        </tr>
+
+                    </thead>
+
+                    <tbody id="workoutList">
+
+                        <tr>
+                            <td colspan="5" class="empty-state">
+                                Loading workouts...
+                            </td>
+                        </tr>
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </section>
+
+    </main>
+
+</div>
+
+<!-- TOAST NOTIFICATION -->
+<div
+    id="toast"
+    class="toast"
+    role="status"
+    aria-live="polite">
+</div>
+
+</body>
+</html>
