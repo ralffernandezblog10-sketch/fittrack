@@ -23,27 +23,44 @@ app.secret_key = os.environ.get(
     "change-this-secret-key-in-vercel"
 )
 
-# TiDB Cloud connection is supplied through Vercel Environment Variables.
-# Local development can use SQLite when DATABASE_URL is not configured.
-database_url = os.environ.get("DATABASE_URL", "").strip()
+# TiDB Cloud connection using separate Vercel Environment Variables.
+# Required in Vercel: DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME.
+db_host = os.environ.get("DB_HOST", "").strip()
+db_port = os.environ.get("DB_PORT", "4000").strip()
+db_user = os.environ.get("DB_USER", "").strip()
+db_password = os.environ.get("DB_PASSWORD", "")
+db_name = os.environ.get("DB_NAME", "").strip()
 
-if database_url.startswith("mysql://"):
-    database_url = database_url.replace(
-        "mysql://", "mysql+pymysql://", 1
+if all([db_host, db_port, db_user, db_password, db_name]):
+    from urllib.parse import quote_plus
+
+    database_url = (
+        f"mysql+pymysql://{quote_plus(db_user)}:{quote_plus(db_password)}"
+        f"@{db_host}:{db_port}/{quote_plus(db_name)}"
     )
-
-if not database_url:
-    if os.environ.get("VERCEL"):
-        raise RuntimeError(
-            "DATABASE_URL is missing. Add your TiDB Cloud connection string "
-            "in Vercel Project Settings > Environment Variables."
-        )
+elif os.environ.get("VERCEL"):
+    missing = [
+        name for name, value in {
+            "DB_HOST": db_host,
+            "DB_PORT": db_port,
+            "DB_USER": db_user,
+            "DB_PASSWORD": db_password,
+            "DB_NAME": db_name,
+        }.items() if not value
+    ]
+    raise RuntimeError(
+        "Missing TiDB environment variable(s): "
+        + ", ".join(missing)
+        + ". Add them in Vercel Project Settings > Environment Variables."
+    )
+else:
+    # SQLite fallback for local development only.
     database_url = "sqlite:///local_dev.db"
 
 connect_args = {}
 
 if database_url.startswith("mysql"):
-    # TiDB Cloud requires TLS. PyMySQL accepts these SSL verification options.
+    # TiDB Cloud requires TLS. PyMySQL enables SSL certificate verification.
     connect_args = {
         "ssl_verify_cert": True,
         "ssl_verify_identity": True
