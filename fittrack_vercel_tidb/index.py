@@ -23,36 +23,42 @@ app.secret_key = os.environ.get(
     "change-this-secret-key-in-vercel"
 )
 
-# Vercel must use the TiDB connection string from Environment Variables.
-# SQLite is kept only for local development, never as a Vercel fallback.
+# TiDB Cloud connection configuration.
+# On Vercel, DATABASE_URL is mandatory. SQLite is only for local development.
 database_url = (os.environ.get("DATABASE_URL") or "").strip()
-is_vercel = os.environ.get("VERCEL", "").lower() == "1"
+
+is_vercel = (
+    os.environ.get("VERCEL", "").strip() == "1"
+    or bool(os.environ.get("VERCEL_ENV", "").strip())
+)
 
 if is_vercel and not database_url:
     raise RuntimeError(
-        "DATABASE_URL is missing. Add it in Vercel > Settings > Environment Variables."
+        "DATABASE_URL is missing. Add the TiDB connection string in "
+        "Vercel > Project Settings > Environment Variables, then redeploy."
     )
 
 if not database_url:
     database_url = "sqlite:///local_dev.db"
 
-# SQLAlchemy needs the PyMySQL driver in the URL.
+# SQLAlchemy must use the PyMySQL driver for TiDB.
 if database_url.startswith("mysql://"):
     database_url = database_url.replace(
         "mysql://", "mysql+pymysql://", 1
     )
 
-# Do not silently deploy with SQLite on Vercel.
 if is_vercel and not database_url.startswith("mysql+pymysql://"):
     raise RuntimeError(
-        "Vercel DATABASE_URL must use mysql+pymysql:// and point to TiDB Cloud."
+        "Invalid DATABASE_URL. Vercel must use a TiDB URL beginning "
+        "with mysql+pymysql://"
     )
 
 connect_args = {}
 if database_url.startswith("mysql+pymysql://"):
+    # TiDB Cloud requires TLS. PyMySQL verifies the server certificate/identity.
     connect_args = {
         "ssl_verify_cert": True,
-        "ssl_verify_identity": True
+        "ssl_verify_identity": True,
     }
 
 app.config.update(
@@ -61,14 +67,13 @@ app.config.update(
     SQLALCHEMY_ENGINE_OPTIONS={
         "pool_pre_ping": True,
         "pool_recycle": 280,
-        # Keep the connection pool small for serverless deployments.
         "pool_size": 1,
         "max_overflow": 0,
-        "connect_args": connect_args
+        "connect_args": connect_args,
     },
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=is_vercel
+    SESSION_COOKIE_SECURE=is_vercel,
 )
 
 db = SQLAlchemy(app)
@@ -1255,7 +1260,8 @@ def health():
 
         return {
             "status": "ok",
-            "database": "connected"
+            "database": "connected",
+            "database_type": db.engine.dialect.name
         }
 
     except Exception:
