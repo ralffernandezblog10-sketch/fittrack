@@ -1,881 +1,594 @@
 
 import os
-import logging
-from datetime import date, datetime
-from urllib.parse import quote_plus
+from datetime import datetime, timedelta
+from functools import wraps
 
-import bcrypt
-
-from flask import (
-    Flask,
-    request,
-    jsonify,
-    session,
-    redirect,
-    url_for
-)
-
+import jwt
+import pymysql
+from flask import Flask, request, jsonify
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text, inspect
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import URL, text
+from sqlalchemy.exc import SQLAlchemyError
+from werkzeug.security import generate_password_hash, check_password_hash
 
 
-# =====================================================
-# APP CONFIGURATION
-# =====================================================
+# =====================================
+# FLASK CONFIGURATION
+# =====================================
 
 app = Flask(__name__)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-app.secret_key = os.environ.get(
-    "SECRET_KEY",
-    "development-secret-key-change-this"
+app.config["SECRET_KEY"] = os.getenv(
+    "SECRET_KEY", "change-this-secret-key"
 )
 
-database_url = os.environ.get("DATABASE_URL")
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
-is_vercel = (
-    os.environ.get("VERCEL") == "1"
-    or bool(os.environ.get("VERCEL_ENV"))
-)
+# =====================================
+# TIDB CLOUD CONFIGURATION
+# =====================================
 
-if is_vercel and not database_url:
-    raise RuntimeError("DATABASE_URL is missing in Vercel environment variables.")
+DB_HOST = os.getenv("DB_HOST")
+DB_PORT = int(os.getenv("DB_PORT", "4000"))
+DB_USER = os.getenv("DB_USER")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
+DB_NAME = os.getenv("DB_NAME", "fitness_tracker")
 
-if database_url:
-    if database_url.startswith("mysql://"):
-        database_url = database_url.replace(
-            "mysql://",
-            "mysql+pymysql://",
-            1
-        )
+if all([DB_HOST, DB_USER, DB_PASSWORD, DB_NAME]):
 
-    if not database_url.startswith("mysql+pymysql://"):
-        raise RuntimeError(
-            "DATABASE_URL must use mysql+pymysql://"
-        )
+    database_url = URL.create(
+        drivername="mysql+pymysql",
+        username=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        database=DB_NAME,
+        query={"ssl_verify_cert": "true"}
+    )
 
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 
-    connect_args = {
-        "ssl_verify_cert": True,
-        "ssl_verify_identity": True
-    }
-
 else:
-    # Local development only
-    app.config["SQLALCHEMY_DATABASE_URI"] = (
-        "sqlite:///local_dev.db"
-    )
-    connect_args = {}
-
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["SQLALCHEMY_DATABASE_URI"] = None
 
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_pre_ping": True,
     "pool_recycle": 280,
-    "pool_size": 1,
+    "pool_size": 2,
     "max_overflow": 0,
-    "connect_args": connect_args
+    "connect_args": {
+        "connect_timeout": 15
+    }
 }
 
 db = SQLAlchemy(app)
 
 
-# =====================================================
+# =====================================
 # DATABASE MODELS
-# =====================================================
+# =====================================
 
 class User(db.Model):
-
     __tablename__ = "users"
 
-    id = db.Column(
-        db.Integer,
-        primary_key=True
-    )
-
-    username = db.Column(
-        db.String(20),
-        unique=True,
-        nullable=False,
-        index=True
-    )
-
-    password = db.Column(
-        db.LargeBinary,
-        nullable=False
-    )
-
-    weight = db.Column(
-        db.Float,
-        nullable=True
-    )
-
-    height = db.Column(
-        db.Float,
-        nullable=True
-    )
-
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(100), unique=True, nullable=False)
+    email = db.Column(db.String(150), unique=True, nullable=False)
+    password = db.Column(db.String(255), nullable=False)
     created_at = db.Column(
-        db.DateTime,
-        server_default=db.func.current_timestamp()
-    )
-
-    exercises = db.relationship(
-        "Exercise",
-        backref="user",
-        lazy=True,
-        cascade="all, delete-orphan"
+        db.DateTime, default=datetime.utcnow
     )
 
 
-class Exercise(db.Model):
+class Workout(db.Model):
+    __tablename__ = "workouts"
 
-    __tablename__ = "exercises"
-
-    id = db.Column(
-        db.Integer,
-        primary_key=True
-    )
-
+    id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(
         db.Integer,
         db.ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True
+        nullable=False
     )
-
+    exercise = db.Column(db.String(150), nullable=False)
+    duration = db.Column(db.Integer, nullable=False)
+    calories = db.Column(db.Integer, default=0)
     date = db.Column(
-        db.String(10),
-        nullable=False,
-        index=True
-    )
-
-    exercise_type = db.Column(
-        db.String(80),
-        nullable=False
-    )
-
-    intensity = db.Column(
-        db.String(20),
-        nullable=False
-    )
-
-    duration = db.Column(
-        db.Integer,
-        nullable=False
-    )
-
-    calories = db.Column(
-        db.Float,
-        nullable=False,
-        default=0
-    )
-
-    notes = db.Column(
-        db.Text,
-        nullable=True
-    )
-
-    bmi = db.Column(
-        db.Float,
-        nullable=True
-    )
-
-    weight = db.Column(
-        db.Float,
-        nullable=True
-    )
-
-    height = db.Column(
-        db.Float,
-        nullable=True
-    )
-
-    created_at = db.Column(
-        db.DateTime,
-        server_default=db.func.current_timestamp()
+        db.DateTime, default=datetime.utcnow
     )
 
 
-# =====================================================
-# DATABASE INITIALIZATION
-# =====================================================
+# =====================================
+# JWT AUTHENTICATION
+# =====================================
 
-def initialize_database():
+def token_required(func):
 
-    try:
-        with app.app_context():
+    @wraps(func)
+    def decorated(*args, **kwargs):
 
-            db.create_all()
+        auth_header = request.headers.get("Authorization")
 
-            inspector = inspect(db.engine)
-            tables = inspector.get_table_names()
+        if not auth_header:
+            return jsonify({"error": "Authorization token required"}), 401
 
-            logger.info("Database initialized.")
-            logger.info("Available tables: %s", tables)
+        parts = auth_header.split()
 
-            required_tables = ["users", "exercises"]
-            missing_tables = [
-                table for table in required_tables
-                if table not in tables
-            ]
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return jsonify({"error": "Invalid authorization header"}), 401
 
-            if missing_tables:
-                raise RuntimeError(
-                    f"Missing database tables: {missing_tables}"
-                )
+        token = parts[1]
 
-    except Exception:
-        logger.exception("Database initialization failed.")
-        raise
+        try:
+            decoded = jwt.decode(
+                token,
+                app.config["SECRET_KEY"],
+                algorithms=["HS256"]
+            )
 
+            request.user_id = decoded["user_id"]
 
-# =====================================================
-# HELPER FUNCTIONS
-# =====================================================
+        except jwt.ExpiredSignatureError:
+            return jsonify({"error": "Token expired"}), 401
 
-def get_current_user():
+        except jwt.InvalidTokenError:
+            return jsonify({"error": "Invalid token"}), 401
 
-    user_id = session.get("user_id")
+        return func(*args, **kwargs)
 
-    if not user_id:
-        return None
-
-    return db.session.get(User, user_id)
+    return decorated
 
 
-def calculate_bmi(weight, height):
-
-    try:
-        weight = float(weight)
-        height = float(height)
-
-        if weight <= 0 or height <= 0:
-            return None
-
-        # Height is entered in centimeters
-        height_meters = height / 100
-
-        return round(
-            weight / (height_meters ** 2),
-            2
-        )
-
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None
-
-
-def exercise_to_dict(exercise):
-
-    return {
-        "id": exercise.id,
-        "user_id": exercise.user_id,
-        "date": exercise.date,
-        "exercise_type": exercise.exercise_type,
-        "intensity": exercise.intensity,
-        "duration": exercise.duration,
-        "calories": exercise.calories,
-        "notes": exercise.notes,
-        "bmi": exercise.bmi,
-        "weight": exercise.weight,
-        "height": exercise.height,
-        "created_at": (
-            exercise.created_at.isoformat()
-            if exercise.created_at else None
-        )
-    }
-
-
-def login_required():
-
-    user = get_current_user()
-
-    if not user:
-        return None
-
-    return user
-
-
-# =====================================================
+# =====================================
 # HOME
-# =====================================================
+# =====================================
 
-@app.route("/")
+@app.route("/", methods=["GET"])
 def home():
-
-    if session.get("user_id"):
-        return redirect(url_for("dashboard"))
 
     return jsonify({
         "message": "FitTrack API is running",
-        "status": "ok"
+        "status": "online",
+        "database": "TiDB Cloud"
     })
 
 
-# =====================================================
-# HEALTH CHECK
-# =====================================================
+# =====================================
+# DATABASE HEALTH CHECK
+# =====================================
 
-@app.route("/health")
+@app.route("/health", methods=["GET"])
 def health():
 
+    if not app.config.get("SQLALCHEMY_DATABASE_URI"):
+        return jsonify({
+            "status": "error",
+            "message": "Database environment variables are missing"
+        }), 500
+
     try:
-        db.session.execute(text("SELECT 1"))
-
-        inspector = inspect(db.engine)
-        tables = inspector.get_table_names()
-
-        required_tables = ["users", "exercises"]
-
-        missing_tables = [
-            table for table in required_tables
-            if table not in tables
-        ]
-
-        if missing_tables:
-            return jsonify({
-                "status": "error",
-                "database": "connected",
-                "missing_tables": missing_tables,
-                "tables": tables
-            }), 500
+        with db.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
 
         return jsonify({
-            "status": "ok",
-            "database": "connected",
-            "database_type": db.engine.dialect.name,
-            "database_name": db.engine.url.database,
-            "tables": tables
-        }), 200
+            "status": "success",
+            "database": "Connected to TiDB Cloud"
+        })
 
-    except Exception:
-        logger.exception("Health check failed.")
+    except SQLAlchemyError:
+        app.logger.exception("Database health check failed")
 
         return jsonify({
             "status": "error",
-            "database": "unavailable"
+            "message": "Database connection failed"
         }), 503
 
-    finally:
-        db.session.remove()
 
-
-# =====================================================
+# =====================================
 # REGISTER
-# =====================================================
+# =====================================
 
-@app.route("/register", methods=["GET", "POST"])
+@app.route("/register", methods=["POST"])
 def register():
 
-    if request.method == "GET":
+    data = request.get_json(silent=True) or {}
+
+    username = data.get("username", "").strip()
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    if not username or not email or not password:
         return jsonify({
-            "message": "Send POST request to register."
-        })
-
-    data = request.get_json(silent=True) or request.form
-
-    username = str(data.get("username", "")).strip()
-    password = str(data.get("password", ""))
-
-    if not username or not password:
-        return jsonify({
-            "error": "Username and password are required."
+            "error": "All fields are required"
         }), 400
 
-    if len(username) > 20:
+    if len(password) < 8:
         return jsonify({
-            "error": "Username must not exceed 20 characters."
+            "error": "Password must be at least 8 characters"
         }), 400
-
-    if len(password) < 6:
-        return jsonify({
-            "error": "Password must be at least 6 characters."
-        }), 400
-
-    existing_user = User.query.filter_by(
-        username=username
-    ).first()
-
-    if existing_user:
-        return jsonify({
-            "error": "Username already exists."
-        }), 409
-
-    hashed_password = bcrypt.hashpw(
-        password.encode("utf-8"),
-        bcrypt.gensalt()
-    )
-
-    user = User(
-        username=username,
-        password=hashed_password
-    )
 
     try:
+
+        existing = User.query.filter(
+            (User.username == username) |
+            (User.email == email)
+        ).first()
+
+        if existing:
+            return jsonify({
+                "error": "Username or email already exists"
+            }), 409
+
+        user = User(
+            username=username,
+            email=email,
+            password=generate_password_hash(password)
+        )
+
         db.session.add(user)
         db.session.commit()
 
         return jsonify({
-            "message": "Registration successful.",
+            "message": "Registration successful",
             "user": {
                 "id": user.id,
-                "username": user.username
+                "username": user.username,
+                "email": user.email
             }
         }), 201
 
-    except IntegrityError:
+    except SQLAlchemyError:
         db.session.rollback()
+        app.logger.exception("Registration failed")
 
         return jsonify({
-            "error": "Username already exists."
-        }), 409
-
-    except Exception:
-        db.session.rollback()
-        logger.exception("Registration failed.")
-
-        return jsonify({
-            "error": "Registration failed."
+            "error": "Registration failed. Check database connection."
         }), 500
 
 
-# =====================================================
+# =====================================
 # LOGIN
-# =====================================================
+# =====================================
 
-@app.route("/login", methods=["GET", "POST"])
+@app.route("/login", methods=["POST"])
 def login():
 
-    if request.method == "GET":
-        return jsonify({
-            "message": "Send POST request to login."
-        })
+    data = request.get_json(silent=True) or {}
 
-    data = request.get_json(silent=True) or request.form
-
-    username = str(data.get("username", "")).strip()
-    password = str(data.get("password", ""))
+    username = data.get("username", "").strip()
+    password = data.get("password", "")
 
     if not username or not password:
         return jsonify({
-            "error": "Username and password are required."
+            "error": "Username and password required"
         }), 400
 
-    user = User.query.filter_by(
-        username=username
-    ).first()
-
-    if not user:
-        return jsonify({
-            "error": "Invalid username or password."
-        }), 401
-
     try:
-        password_valid = bcrypt.checkpw(
-            password.encode("utf-8"),
-            bytes(user.password)
+
+        user = User.query.filter_by(
+            username=username
+        ).first()
+
+        if not user or not check_password_hash(
+            user.password, password
+        ):
+            return jsonify({
+                "error": "Invalid username or password"
+            }), 401
+
+        token = jwt.encode(
+            {
+                "user_id": user.id,
+                "exp": datetime.utcnow() + timedelta(days=7)
+            },
+            app.config["SECRET_KEY"],
+            algorithm="HS256"
         )
-    except Exception:
-        password_valid = False
-
-    if not password_valid:
-        return jsonify({
-            "error": "Invalid username or password."
-        }), 401
-
-    session.clear()
-    session["user_id"] = user.id
-
-    return jsonify({
-        "message": "Login successful.",
-        "user": {
-            "id": user.id,
-            "username": user.username
-        }
-    }), 200
-
-
-# =====================================================
-# LOGOUT
-# =====================================================
-
-@app.route("/logout", methods=["GET", "POST"])
-def logout():
-
-    session.clear()
-
-    return jsonify({
-        "message": "Logout successful."
-    })
-
-
-# =====================================================
-# CURRENT USER PROFILE
-# =====================================================
-
-@app.route("/profile", methods=["GET", "PUT", "POST"])
-def profile():
-
-    user = login_required()
-
-    if not user:
-        return jsonify({
-            "error": "Please login first."
-        }), 401
-
-    if request.method == "GET":
 
         return jsonify({
-            "id": user.id,
-            "username": user.username,
-            "weight": user.weight,
-            "height": user.height,
-            "bmi": calculate_bmi(
-                user.weight,
-                user.height
-            )
+            "message": "Login successful",
+            "token": token,
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email
+            }
         })
 
-    data = request.get_json(silent=True) or request.form
-
-    try:
-        if data.get("weight") not in (None, ""):
-            user.weight = float(data.get("weight"))
-
-        if data.get("height") not in (None, ""):
-            user.height = float(data.get("height"))
-
-        if user.weight is not None and user.weight <= 0:
-            return jsonify({"error": "Invalid weight."}), 400
-
-        if user.height is not None and user.height <= 0:
-            return jsonify({"error": "Invalid height."}), 400
-
-        db.session.commit()
+    except SQLAlchemyError:
+        app.logger.exception("Login failed")
 
         return jsonify({
-            "message": "Profile updated.",
-            "weight": user.weight,
-            "height": user.height,
-            "bmi": calculate_bmi(
-                user.weight,
-                user.height
-            )
-        })
-
-    except (ValueError, TypeError):
-        db.session.rollback()
-
-        return jsonify({
-            "error": "Weight and height must be valid numbers."
-        }), 400
-
-    except Exception:
-        db.session.rollback()
-        logger.exception("Profile update failed.")
-
-        return jsonify({
-            "error": "Profile update failed."
+            "error": "Database error"
         }), 500
 
 
-# =====================================================
-# DASHBOARD
-# =====================================================
+# =====================================
+# CURRENT USER
+# =====================================
 
-@app.route("/dashboard")
-def dashboard():
+@app.route("/me", methods=["GET"])
+@token_required
+def current_user():
 
-    user = login_required()
+    user = db.session.get(User, request.user_id)
 
     if not user:
-        return jsonify({
-            "error": "Please login first."
-        }), 401
-
-    exercises = Exercise.query.filter_by(
-        user_id=user.id
-    ).order_by(
-        Exercise.id.desc()
-    ).all()
-
-    total_workouts = len(exercises)
-
-    total_duration = sum(
-        exercise.duration for exercise in exercises
-    )
-
-    total_calories = sum(
-        exercise.calories for exercise in exercises
-    )
+        return jsonify({"error": "User not found"}), 404
 
     return jsonify({
-        "user": user.username,
-        "total_workouts": total_workouts,
-        "total_duration": total_duration,
-        "total_calories": round(total_calories, 2),
-        "bmi": calculate_bmi(
-            user.weight,
-            user.height
-        ),
-        "exercises": [
-            exercise_to_dict(exercise)
-            for exercise in exercises
-        ]
+        "id": user.id,
+        "username": user.username,
+        "email": user.email
     })
 
 
-# =====================================================
-# EXERCISES - GET ALL / ADD
-# =====================================================
+# =====================================
+# BMI CALCULATOR
+# =====================================
 
-@app.route("/exercises", methods=["GET", "POST"])
-def exercises():
+@app.route("/bmi", methods=["POST"])
+@token_required
+def calculate_bmi():
 
-    user = login_required()
-
-    if not user:
-        return jsonify({
-            "error": "Please login first."
-        }), 401
-
-    if request.method == "GET":
-
-        records = Exercise.query.filter_by(
-            user_id=user.id
-        ).order_by(
-            Exercise.id.desc()
-        ).all()
-
-        return jsonify([
-            exercise_to_dict(record)
-            for record in records
-        ])
-
-    data = request.get_json(silent=True) or request.form
-
-    required_fields = [
-        "date",
-        "exercise_type",
-        "intensity",
-        "duration"
-    ]
-
-    for field in required_fields:
-        if data.get(field) in (None, ""):
-            return jsonify({
-                "error": f"{field} is required."
-            }), 400
+    data = request.get_json(silent=True) or {}
 
     try:
-        duration = int(data.get("duration"))
+        weight = float(data.get("weight", 0))
+        height = float(data.get("height", 0))
 
-        if duration <= 0:
+        if weight <= 0 or height <= 0:
+            raise ValueError()
+
+        height_m = height / 100
+        bmi = weight / (height_m ** 2)
+
+        if bmi < 18.5:
+            category = "Underweight"
+        elif bmi < 25:
+            category = "Normal weight"
+        elif bmi < 30:
+            category = "Overweight"
+        else:
+            category = "Obese"
+
+        return jsonify({
+            "bmi": round(bmi, 2),
+            "category": category
+        })
+
+    except (ValueError, TypeError, ZeroDivisionError):
+        return jsonify({
+            "error": "Provide valid weight in kg and height in cm"
+        }), 400
+
+
+# =====================================
+# CALORIE CALCULATOR
+# =====================================
+
+@app.route("/calories", methods=["POST"])
+@token_required
+def calculate_calories():
+
+    data = request.get_json(silent=True) or {}
+
+    try:
+        weight = float(data.get("weight", 0))
+        height = float(data.get("height", 0))
+        age = int(data.get("age", 0))
+        gender = data.get("gender", "").lower()
+        activity = float(data.get("activity", 1.2))
+
+        if weight <= 0 or height <= 0 or age <= 0:
+            raise ValueError()
+
+        if gender not in ("male", "female"):
             return jsonify({
-                "error": "Duration must be greater than zero."
+                "error": "Gender must be male or female"
             }), 400
 
-        workout_date = str(data.get("date"))
-
-        # Validate ISO date
-        datetime.strptime(workout_date, "%Y-%m-%d")
-
-        weight = (
-            float(data.get("weight"))
-            if data.get("weight") not in (None, "")
-            else user.weight
-        )
-
-        height = (
-            float(data.get("height"))
-            if data.get("height") not in (None, "")
-            else user.height
-        )
-
-        calories = float(data.get("calories") or 0)
-
-        if calories < 0:
+        if activity not in (1.2, 1.375, 1.55, 1.725, 1.9):
             return jsonify({
-                "error": "Calories cannot be negative."
+                "error": "Invalid activity level"
             }), 400
 
-        exercise = Exercise(
-            user_id=user.id,
-            date=workout_date,
-            exercise_type=str(data.get("exercise_type")).strip(),
-            intensity=str(data.get("intensity")).strip(),
+        if gender == "male":
+            bmr = 10 * weight + 6.25 * height - 5 * age + 5
+        else:
+            bmr = 10 * weight + 6.25 * height - 5 * age - 161
+
+        calories = bmr * activity
+
+        return jsonify({
+            "bmr": round(bmr),
+            "daily_calories": round(calories)
+        })
+
+    except (ValueError, TypeError):
+        return jsonify({
+            "error": "Invalid calculator inputs"
+        }), 400
+
+
+# =====================================
+# ADD WORKOUT
+# =====================================
+
+@app.route("/workouts", methods=["POST"])
+@token_required
+def add_workout():
+
+    data = request.get_json(silent=True) or {}
+
+    exercise = data.get("exercise", "").strip()
+
+    try:
+        duration = int(data.get("duration", 0))
+        calories = int(data.get("calories", 0))
+
+        if not exercise or duration <= 0 or calories < 0:
+            raise ValueError()
+
+        workout = Workout(
+            user_id=request.user_id,
+            exercise=exercise,
             duration=duration,
-            calories=calories,
-            notes=data.get("notes"),
-            weight=weight,
-            height=height,
-            bmi=calculate_bmi(weight, height)
+            calories=calories
         )
 
-        db.session.add(exercise)
+        db.session.add(workout)
         db.session.commit()
 
         return jsonify({
-            "message": "Exercise added successfully.",
-            "exercise": exercise_to_dict(exercise)
+            "message": "Workout added",
+            "id": workout.id
         }), 201
 
     except (ValueError, TypeError):
-        db.session.rollback()
-
         return jsonify({
-            "error": "Invalid exercise data."
+            "error": "Invalid workout details"
         }), 400
 
-    except Exception:
+    except SQLAlchemyError:
         db.session.rollback()
-        logger.exception("Adding exercise failed.")
+        app.logger.exception("Add workout failed")
 
         return jsonify({
-            "error": "Unable to add exercise."
+            "error": "Could not save workout"
         }), 500
 
 
-# =====================================================
-# EXERCISE - GET / UPDATE / DELETE ONE
-# =====================================================
+# =====================================
+# GET WORKOUTS
+# =====================================
 
-@app.route(
-    "/exercises/<int:exercise_id>",
-    methods=["GET", "PUT", "PATCH", "DELETE"]
-)
-def exercise_detail(exercise_id):
+@app.route("/workouts", methods=["GET"])
+@token_required
+def get_workouts():
 
-    user = login_required()
+    workouts = Workout.query.filter_by(
+        user_id=request.user_id
+    ).order_by(Workout.date.desc()).all()
 
-    if not user:
-        return jsonify({
-            "error": "Please login first."
-        }), 401
+    return jsonify([
+        {
+            "id": w.id,
+            "exercise": w.exercise,
+            "duration": w.duration,
+            "calories": w.calories,
+            "date": w.date.isoformat()
+        }
+        for w in workouts
+    ])
 
-    exercise = Exercise.query.filter_by(
-        id=exercise_id,
-        user_id=user.id
+
+# =====================================
+# UPDATE WORKOUT
+# =====================================
+
+@app.route("/workouts/<int:workout_id>", methods=["PUT"])
+@token_required
+def update_workout(workout_id):
+
+    workout = Workout.query.filter_by(
+        id=workout_id,
+        user_id=request.user_id
     ).first()
 
-    if not exercise:
-        return jsonify({
-            "error": "Exercise not found."
-        }), 404
+    if not workout:
+        return jsonify({"error": "Workout not found"}), 404
 
-    if request.method == "GET":
-        return jsonify(exercise_to_dict(exercise))
-
-    if request.method == "DELETE":
-
-        try:
-            db.session.delete(exercise)
-            db.session.commit()
-
-            return jsonify({
-                "message": "Exercise deleted successfully."
-            })
-
-        except Exception:
-            db.session.rollback()
-            logger.exception("Deleting exercise failed.")
-
-            return jsonify({
-                "error": "Unable to delete exercise."
-            }), 500
-
-    data = request.get_json(silent=True) or request.form
+    data = request.get_json(silent=True) or {}
 
     try:
-        if data.get("date") not in (None, ""):
-            workout_date = str(data.get("date"))
-            datetime.strptime(workout_date, "%Y-%m-%d")
-            exercise.date = workout_date
+        if "exercise" in data:
+            workout.exercise = data["exercise"].strip()
 
-        if data.get("exercise_type") not in (None, ""):
-            exercise.exercise_type = str(
-                data.get("exercise_type")
-            ).strip()
+        if "duration" in data:
+            workout.duration = int(data["duration"])
 
-        if data.get("intensity") not in (None, ""):
-            exercise.intensity = str(
-                data.get("intensity")
-            ).strip()
+        if "calories" in data:
+            workout.calories = int(data["calories"])
 
-        if data.get("duration") not in (None, ""):
-            exercise.duration = int(data.get("duration"))
-
-            if exercise.duration <= 0:
-                return jsonify({
-                    "error": "Duration must be greater than zero."
-                }), 400
-
-        if data.get("calories") not in (None, ""):
-            exercise.calories = float(data.get("calories"))
-
-            if exercise.calories < 0:
-                return jsonify({
-                    "error": "Calories cannot be negative."
-                }), 400
-
-        if "notes" in data:
-            exercise.notes = data.get("notes")
-
-        if data.get("weight") not in (None, ""):
-            exercise.weight = float(data.get("weight"))
-
-        if data.get("height") not in (None, ""):
-            exercise.height = float(data.get("height"))
-
-        exercise.bmi = calculate_bmi(
-            exercise.weight,
-            exercise.height
-        )
+        if workout.duration <= 0 or workout.calories < 0:
+            raise ValueError()
 
         db.session.commit()
 
-        return jsonify({
-            "message": "Exercise updated successfully.",
-            "exercise": exercise_to_dict(exercise)
-        })
+        return jsonify({"message": "Workout updated"})
 
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         db.session.rollback()
 
         return jsonify({
-            "error": "Invalid exercise data."
+            "error": "Invalid workout details"
         }), 400
 
-    except Exception:
+    except SQLAlchemyError:
         db.session.rollback()
-        logger.exception("Updating exercise failed.")
+        app.logger.exception("Update workout failed")
 
-        return jsonify({
-            "error": "Unable to update exercise."
-        }), 500
+        return jsonify({"error": "Update failed"}), 500
 
 
-# =====================================================
-# DATABASE TABLE INITIALIZATION
-# =====================================================
+# =====================================
+# DELETE WORKOUT
+# =====================================
 
-# Create tables when the application starts.
-# Existing tables and data are not deleted by create_all().
+@app.route("/workouts/<int:workout_id>", methods=["DELETE"])
+@token_required
+def delete_workout(workout_id):
+
+    workout = Workout.query.filter_by(
+        id=workout_id,
+        user_id=request.user_id
+    ).first()
+
+    if not workout:
+        return jsonify({"error": "Workout not found"}), 404
+
+    try:
+        db.session.delete(workout)
+        db.session.commit()
+
+        return jsonify({"message": "Workout deleted"})
+
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.exception("Delete workout failed")
+
+        return jsonify({"error": "Delete failed"}), 500
+
+
+# =====================================
+# INITIALIZE DATABASE
+# =====================================
+
+def initialize_database():
+
+    if not app.config.get("SQLALCHEMY_DATABASE_URI"):
+        app.logger.error("Missing TiDB environment variables")
+        return
+
+    try:
+        with app.app_context():
+            db.create_all()
+            app.logger.info("Database tables initialized")
+
+    except SQLAlchemyError:
+        app.logger.exception("Database initialization failed")
+
+
+# =====================================
+# VERCEL ENTRY POINT
+# =====================================
+
 initialize_database()
 
 
-# =====================================================
-# LOCAL DEVELOPMENT
-# =====================================================
-
 if __name__ == "__main__":
-
     app.run(
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
+        port=int(os.getenv("PORT", 5000)),
         debug=False
     )
