@@ -23,19 +23,33 @@ app.secret_key = os.environ.get(
     "change-this-secret-key-in-vercel"
 )
 
-database_url = os.environ.get("DATABASE_URL", "")
+# Vercel must use the TiDB connection string from Environment Variables.
+# SQLite is kept only for local development, never as a Vercel fallback.
+database_url = (os.environ.get("DATABASE_URL") or "").strip()
+is_vercel = os.environ.get("VERCEL", "").lower() == "1"
 
-if database_url.startswith("mysql://"):
-    database_url = database_url.replace(
-        "mysql://", "mysql+pymysql://", 1
+if is_vercel and not database_url:
+    raise RuntimeError(
+        "DATABASE_URL is missing. Add it in Vercel > Settings > Environment Variables."
     )
 
 if not database_url:
     database_url = "sqlite:///local_dev.db"
 
-connect_args = {}
+# SQLAlchemy needs the PyMySQL driver in the URL.
+if database_url.startswith("mysql://"):
+    database_url = database_url.replace(
+        "mysql://", "mysql+pymysql://", 1
+    )
 
-if database_url.startswith("mysql"):
+# Do not silently deploy with SQLite on Vercel.
+if is_vercel and not database_url.startswith("mysql+pymysql://"):
+    raise RuntimeError(
+        "Vercel DATABASE_URL must use mysql+pymysql:// and point to TiDB Cloud."
+    )
+
+connect_args = {}
+if database_url.startswith("mysql+pymysql://"):
     connect_args = {
         "ssl_verify_cert": True,
         "ssl_verify_identity": True
@@ -47,13 +61,14 @@ app.config.update(
     SQLALCHEMY_ENGINE_OPTIONS={
         "pool_pre_ping": True,
         "pool_recycle": 280,
-        "pool_size": 5,
-        "max_overflow": 2,
+        # Keep the connection pool small for serverless deployments.
+        "pool_size": 1,
+        "max_overflow": 0,
         "connect_args": connect_args
     },
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=True
+    SESSION_COOKIE_SECURE=is_vercel
 )
 
 db = SQLAlchemy(app)
@@ -135,6 +150,8 @@ class Exercise(db.Model):
 # ==========================================
 
 def initialize_database():
+    # Creates missing tables in TiDB. The TiDB user must have CREATE privileges.
+    # Existing tables and records are not deleted by create_all().
     with app.app_context():
         db.create_all()
 
