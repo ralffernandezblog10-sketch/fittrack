@@ -1,16 +1,18 @@
 
 import os
 import logging
-from datetime import datetime, timedelta
+import math
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import jwt
+from dotenv import load_dotenv
 
 from flask import Flask, request, jsonify
 from flask_sqlalchemy import SQLAlchemy
 
 from sqlalchemy import URL, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 
 from werkzeug.security import (
     generate_password_hash,
@@ -18,23 +20,20 @@ from werkzeug.security import (
 )
 
 
-# ==========================================
-# APPLICATION CONFIGURATION
-# ==========================================
+# ==================================================
+# ENVIRONMENT CONFIGURATION
+# ==================================================
 
-app = Flask(__name__)
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 
-app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
+app = Flask(__name__)
 
-if not app.config["SECRET_KEY"]:
-    raise RuntimeError("SECRET_KEY environment variable is missing")
+SECRET_KEY = os.getenv("SECRET_KEY")
 
-
-# ==========================================
-# TIDB CLOUD DATABASE CONFIGURATION
-# ==========================================
+if not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY environment variable is missing.")
 
 DB_HOST = os.getenv("DB_HOST")
 DB_PORT = int(os.getenv("DB_PORT", "4000"))
@@ -42,19 +41,19 @@ DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 DB_NAME = os.getenv("DB_NAME", "fitness_tracker")
 
-required_variables = [
-    DB_HOST,
-    DB_USER,
-    DB_PASSWORD,
-    DB_NAME
-]
-
-if not all(required_variables):
+if not all([DB_HOST, DB_USER, DB_PASSWORD, DB_NAME]):
     raise RuntimeError(
-        "Missing database environment variables. "
+        "Database environment variables are missing. "
         "Check DB_HOST, DB_USER, DB_PASSWORD and DB_NAME."
     )
 
+app.config["SECRET_KEY"] = SECRET_KEY
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+
+# ==================================================
+# TIDB CLOUD CONNECTION
+# ==================================================
 
 database_url = URL.create(
     drivername="mysql+pymysql",
@@ -68,15 +67,12 @@ database_url = URL.create(
     }
 )
 
-
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url
-
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_pre_ping": True,
     "pool_recycle": 280,
-    "pool_size": 2,
+    "pool_size": 1,
     "max_overflow": 0,
     "connect_args": {
         "connect_timeout": 15
@@ -86,9 +82,9 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
 db = SQLAlchemy(app)
 
 
-# ==========================================
+# ==================================================
 # DATABASE MODELS
-# ==========================================
+# ==================================================
 
 class User(db.Model):
 
@@ -121,6 +117,13 @@ class User(db.Model):
         default=datetime.utcnow
     )
 
+    workouts = db.relationship(
+        "Workout",
+        backref="user",
+        lazy=True,
+        cascade="all, delete-orphan"
+    )
+
 
 class Workout(db.Model):
 
@@ -134,7 +137,8 @@ class Workout(db.Model):
     user_id = db.Column(
         db.Integer,
         db.ForeignKey("users.id"),
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     exercise = db.Column(
@@ -149,7 +153,8 @@ class Workout(db.Model):
 
     calories = db.Column(
         db.Integer,
-        default=0
+        default=0,
+        nullable=False
     )
 
     date = db.Column(
@@ -158,9 +163,34 @@ class Workout(db.Model):
     )
 
 
-# ==========================================
+# ==================================================
+# RESPONSE HELPERS
+# ==================================================
+
+def error_response(message, status=400):
+
+    return jsonify({
+        "success": False,
+        "message": message
+    }), status
+
+
+def get_json_data():
+
+    return request.get_json(silent=True) or {}
+
+
+def valid_number(value):
+
+    return (
+        isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
+# ==================================================
 # JWT AUTHENTICATION
-# ==========================================
+# ==================================================
 
 def token_required(function):
 
@@ -168,57 +198,55 @@ def token_required(function):
     def decorated(*args, **kwargs):
 
         authorization = request.headers.get(
-            "Authorization"
+            "Authorization", ""
         )
-
-        if not authorization:
-            return jsonify({
-                "success": False,
-                "message": "Authorization token required"
-            }), 401
 
         parts = authorization.split()
 
         if len(parts) != 2 or parts[0].lower() != "bearer":
-            return jsonify({
-                "success": False,
-                "message": "Invalid authorization header"
-            }), 401
 
-        token = parts[1]
+            return error_response(
+                "Authorization token required",
+                401
+            )
 
         try:
 
             decoded = jwt.decode(
-                token,
+                parts[1],
                 app.config["SECRET_KEY"],
                 algorithms=["HS256"]
             )
 
-            request.user_id = decoded["user_id"]
+            request.user_id = int(decoded["user_id"])
 
         except jwt.ExpiredSignatureError:
 
-            return jsonify({
-                "success": False,
-                "message": "Token expired"
-            }), 401
+            return error_response(
+                "Token expired",
+                401
+            )
 
-        except jwt.InvalidTokenError:
+        except (
+            jwt.InvalidTokenError,
+            ValueError,
+            KeyError,
+            TypeError
+        ):
 
-            return jsonify({
-                "success": False,
-                "message": "Invalid token"
-            }), 401
+            return error_response(
+                "Invalid token",
+                401
+            )
 
         return function(*args, **kwargs)
 
     return decorated
 
 
-# ==========================================
-# HOME ROUTE
-# ==========================================
+# ==================================================
+# HOME
+# ==================================================
 
 @app.route("/", methods=["GET"])
 def home():
@@ -226,13 +254,14 @@ def home():
     return jsonify({
         "success": True,
         "message": "FitTrack API is running",
-        "status": "online"
+        "status": "online",
+        "version": "1.0"
     })
 
 
-# ==========================================
-# DATABASE HEALTH CHECK
-# ==========================================
+# ==================================================
+# HEALTH CHECK
+# ==================================================
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -241,37 +270,35 @@ def health():
 
         with db.engine.connect() as connection:
 
-            connection.execute(
-                text("SELECT 1")
-            )
+            connection.execute(text("SELECT 1"))
 
         return jsonify({
             "success": True,
+            "application": "FitTrack",
             "database": "Connected to TiDB Cloud",
             "status": "healthy"
-        }), 200
+        })
 
     except SQLAlchemyError:
 
         app.logger.exception(
-            "TiDB connection failed"
+            "Database health check failed"
         )
 
-        return jsonify({
-            "success": False,
-            "database": "Disconnected",
-            "message": "Unable to connect to database"
-        }), 503
+        return error_response(
+            "Unable to connect to TiDB Cloud",
+            503
+        )
 
 
-# ==========================================
-# REGISTER USER
-# ==========================================
+# ==================================================
+# REGISTER
+# ==================================================
 
 @app.route("/register", methods=["POST"])
 def register():
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_data()
 
     username = str(
         data.get("username", "")
@@ -285,17 +312,33 @@ def register():
 
     if not username or not email or not password:
 
-        return jsonify({
-            "success": False,
-            "message": "All fields are required"
-        }), 400
+        return error_response(
+            "All fields are required"
+        )
+
+    if not isinstance(password, str):
+
+        return error_response(
+            "Invalid password"
+        )
 
     if len(password) < 8:
 
-        return jsonify({
-            "success": False,
-            "message": "Password must be at least 8 characters"
-        }), 400
+        return error_response(
+            "Password must be at least 8 characters"
+        )
+
+    if len(username) > 100 or len(email) > 150:
+
+        return error_response(
+            "Input is too long"
+        )
+
+    if "@" not in email:
+
+        return error_response(
+            "Invalid email address"
+        )
 
     try:
 
@@ -306,52 +349,61 @@ def register():
 
         if existing_user:
 
-            return jsonify({
-                "success": False,
-                "message": "Username or email already exists"
-            }), 409
+            return error_response(
+                "Username or email already exists",
+                409
+            )
 
-        new_user = User(
+        user = User(
             username=username,
             email=email,
             password=generate_password_hash(password)
         )
 
-        db.session.add(new_user)
+        db.session.add(user)
         db.session.commit()
 
         return jsonify({
             "success": True,
             "message": "Registration successful",
             "user": {
-                "id": new_user.id,
-                "username": new_user.username,
-                "email": new_user.email
+                "id": user.id,
+                "username": user.username,
+                "email": user.email
             }
         }), 201
+
+    except IntegrityError:
+
+        db.session.rollback()
+
+        return error_response(
+            "Username or email already exists",
+            409
+        )
 
     except SQLAlchemyError:
 
         db.session.rollback()
 
         app.logger.exception(
-            "Registration error"
+            "Registration failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Database registration error"
-        }), 500
+        return error_response(
+            "Database registration error",
+            500
+        )
 
 
-# ==========================================
-# LOGIN USER
-# ==========================================
+# ==================================================
+# LOGIN
+# ==================================================
 
 @app.route("/login", methods=["POST"])
 def login():
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_data()
 
     username = str(
         data.get("username", "")
@@ -361,10 +413,15 @@ def login():
 
     if not username or not password:
 
-        return jsonify({
-            "success": False,
-            "message": "Username and password required"
-        }), 400
+        return error_response(
+            "Username and password required"
+        )
+
+    if not isinstance(password, str):
+
+        return error_response(
+            "Invalid password"
+        )
 
     try:
 
@@ -372,27 +429,21 @@ def login():
             username=username
         ).first()
 
-        if not user:
-
-            return jsonify({
-                "success": False,
-                "message": "Invalid username or password"
-            }), 401
-
-        if not check_password_hash(
+        if not user or not check_password_hash(
             user.password,
             password
         ):
 
-            return jsonify({
-                "success": False,
-                "message": "Invalid username or password"
-            }), 401
+            return error_response(
+                "Invalid username or password",
+                401
+            )
 
         token = jwt.encode(
             {
                 "user_id": user.id,
-                "exp": datetime.utcnow() + timedelta(days=7)
+                "exp": datetime.now(timezone.utc)
+                + timedelta(days=7)
             },
             app.config["SECRET_KEY"],
             algorithm="HS256"
@@ -411,62 +462,90 @@ def login():
 
     except SQLAlchemyError:
 
+        db.session.rollback()
+
         app.logger.exception(
-            "Login database error"
+            "Login failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Database error"
-        }), 500
+        return error_response(
+            "Database login error",
+            500
+        )
 
 
-# ==========================================
+# ==================================================
 # CURRENT USER
-# ==========================================
+# ==================================================
 
 @app.route("/me", methods=["GET"])
 @token_required
 def get_current_user():
 
-    user = db.session.get(
-        User,
-        request.user_id
-    )
+    try:
 
-    if not user:
+        user = db.session.get(
+            User,
+            request.user_id
+        )
+
+        if not user:
+
+            return error_response(
+                "User not found",
+                404
+            )
 
         return jsonify({
-            "success": False,
-            "message": "User not found"
-        }), 404
+            "success": True,
+            "user": {
+                "id": user.id,
+                "username": user.username,
+                "email": user.email,
+                "created_at": user.created_at.isoformat()
+                if user.created_at else None
+            }
+        })
 
-    return jsonify({
-        "success": True,
-        "user": {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email
-        }
-    })
+    except SQLAlchemyError:
+
+        db.session.rollback()
+
+        app.logger.exception(
+            "User retrieval failed"
+        )
+
+        return error_response(
+            "Unable to retrieve user",
+            500
+        )
 
 
-# ==========================================
+# ==================================================
 # BMI CALCULATOR
-# ==========================================
+# ==================================================
 
 @app.route("/bmi", methods=["POST"])
 @token_required
 def calculate_bmi():
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_data()
 
     try:
 
         weight = float(data.get("weight", 0))
         height = float(data.get("height", 0))
 
-        if weight <= 0 or height <= 0:
+        if not all([
+            math.isfinite(weight),
+            math.isfinite(height)
+        ]):
+            raise ValueError
+
+        if not (0 < weight <= 500):
+            raise ValueError
+
+        if not (0 < height <= 300):
             raise ValueError
 
         height_m = height / 100
@@ -493,21 +572,20 @@ def calculate_bmi():
 
     except (ValueError, TypeError):
 
-        return jsonify({
-            "success": False,
-            "message": "Invalid height or weight"
-        }), 400
+        return error_response(
+            "Invalid height or weight"
+        )
 
 
-# ==========================================
+# ==================================================
 # CALORIE CALCULATOR
-# ==========================================
+# ==================================================
 
 @app.route("/calories", methods=["POST"])
 @token_required
 def calculate_calories():
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_data()
 
     try:
 
@@ -523,14 +601,31 @@ def calculate_calories():
             data.get("activity", 1.2)
         )
 
-        if weight <= 0 or height <= 0 or age <= 0:
+        if not all([
+            math.isfinite(weight),
+            math.isfinite(height),
+            math.isfinite(activity)
+        ]):
+            raise ValueError
+
+        if not (0 < weight <= 500):
+            raise ValueError
+
+        if not (0 < height <= 300):
+            raise ValueError
+
+        if not (1 <= age <= 120):
             raise ValueError
 
         if gender not in ["male", "female"]:
             raise ValueError
 
         if activity not in [
-            1.2, 1.375, 1.55, 1.725, 1.9
+            1.2,
+            1.375,
+            1.55,
+            1.725,
+            1.9
         ]:
             raise ValueError
 
@@ -562,21 +657,20 @@ def calculate_calories():
 
     except (ValueError, TypeError):
 
-        return jsonify({
-            "success": False,
-            "message": "Invalid calculator inputs"
-        }), 400
+        return error_response(
+            "Invalid calculator inputs"
+        )
 
 
-# ==========================================
+# ==================================================
 # ADD WORKOUT
-# ==========================================
+# ==================================================
 
 @app.route("/workouts", methods=["POST"])
 @token_required
 def add_workout():
 
-    data = request.get_json(silent=True) or {}
+    data = get_json_data()
 
     exercise = str(
         data.get("exercise", "")
@@ -584,10 +678,18 @@ def add_workout():
 
     try:
 
-        duration = int(data.get("duration", 0))
-        calories = int(data.get("calories", 0))
+        duration = int(
+            data.get("duration", 0)
+        )
 
-        if not exercise or duration <= 0 or calories < 0:
+        calories = int(
+            data.get("calories", 0)
+        )
+
+        if not exercise or len(exercise) > 150:
+            raise ValueError
+
+        if duration <= 0 or calories < 0:
             raise ValueError
 
         workout = Workout(
@@ -608,28 +710,29 @@ def add_workout():
 
     except (ValueError, TypeError):
 
-        return jsonify({
-            "success": False,
-            "message": "Invalid workout details"
-        }), 400
+        db.session.rollback()
+
+        return error_response(
+            "Invalid workout details"
+        )
 
     except SQLAlchemyError:
 
         db.session.rollback()
 
         app.logger.exception(
-            "Workout insertion failed"
+            "Add workout failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Unable to add workout"
-        }), 500
+        return error_response(
+            "Unable to add workout",
+            500
+        )
 
 
-# ==========================================
-# GET USER WORKOUTS
-# ==========================================
+# ==================================================
+# GET WORKOUTS
+# ==================================================
 
 @app.route("/workouts", methods=["GET"])
 @token_required
@@ -652,6 +755,7 @@ def get_workouts():
                     "duration": workout.duration,
                     "calories": workout.calories,
                     "date": workout.date.isoformat()
+                    if workout.date else None
                 }
                 for workout in workouts
             ]
@@ -659,58 +763,69 @@ def get_workouts():
 
     except SQLAlchemyError:
 
+        db.session.rollback()
+
         app.logger.exception(
             "Get workouts failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Unable to retrieve workouts"
-        }), 500
+        return error_response(
+            "Unable to retrieve workouts",
+            500
+        )
 
 
-# ==========================================
+# ==================================================
 # UPDATE WORKOUT
-# ==========================================
+# ==================================================
 
-@app.route(
-    "/workouts/<int:workout_id>",
-    methods=["PUT"]
-)
+@app.route("/workouts/<int:workout_id>", methods=["PUT"])
 @token_required
 def update_workout(workout_id):
 
-    workout = Workout.query.filter_by(
-        id=workout_id,
-        user_id=request.user_id
-    ).first()
-
-    if not workout:
-
-        return jsonify({
-            "success": False,
-            "message": "Workout not found"
-        }), 404
-
-    data = request.get_json(silent=True) or {}
-
     try:
 
-        if "exercise" in data:
-            exercise = str(data["exercise"]).strip()
+        workout = Workout.query.filter_by(
+            id=workout_id,
+            user_id=request.user_id
+        ).first()
 
-            if not exercise:
+        if not workout:
+
+            return error_response(
+                "Workout not found",
+                404
+            )
+
+        data = get_json_data()
+
+        if "exercise" in data:
+
+            exercise = str(
+                data["exercise"]
+            ).strip()
+
+            if not exercise or len(exercise) > 150:
                 raise ValueError
 
             workout.exercise = exercise
 
         if "duration" in data:
-            workout.duration = int(data["duration"])
+
+            workout.duration = int(
+                data["duration"]
+            )
 
         if "calories" in data:
-            workout.calories = int(data["calories"])
 
-        if workout.duration <= 0 or workout.calories < 0:
+            workout.calories = int(
+                data["calories"]
+            )
+
+        if workout.duration <= 0:
+            raise ValueError
+
+        if workout.calories < 0:
             raise ValueError
 
         db.session.commit()
@@ -724,49 +839,45 @@ def update_workout(workout_id):
 
         db.session.rollback()
 
-        return jsonify({
-            "success": False,
-            "message": "Invalid workout details"
-        }), 400
+        return error_response(
+            "Invalid workout details"
+        )
 
     except SQLAlchemyError:
 
         db.session.rollback()
 
         app.logger.exception(
-            "Workout update failed"
+            "Update workout failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Unable to update workout"
-        }), 500
+        return error_response(
+            "Unable to update workout",
+            500
+        )
 
 
-# ==========================================
+# ==================================================
 # DELETE WORKOUT
-# ==========================================
+# ==================================================
 
-@app.route(
-    "/workouts/<int:workout_id>",
-    methods=["DELETE"]
-)
+@app.route("/workouts/<int:workout_id>", methods=["DELETE"])
 @token_required
 def delete_workout(workout_id):
 
-    workout = Workout.query.filter_by(
-        id=workout_id,
-        user_id=request.user_id
-    ).first()
-
-    if not workout:
-
-        return jsonify({
-            "success": False,
-            "message": "Workout not found"
-        }), 404
-
     try:
+
+        workout = Workout.query.filter_by(
+            id=workout_id,
+            user_id=request.user_id
+        ).first()
+
+        if not workout:
+
+            return error_response(
+                "Workout not found",
+                404
+            )
 
         db.session.delete(workout)
         db.session.commit()
@@ -781,38 +892,54 @@ def delete_workout(workout_id):
         db.session.rollback()
 
         app.logger.exception(
-            "Workout deletion failed"
+            "Delete workout failed"
         )
 
-        return jsonify({
-            "success": False,
-            "message": "Unable to delete workout"
-        }), 500
+        return error_response(
+            "Unable to delete workout",
+            500
+        )
 
 
-# ==========================================
+# ==================================================
 # DATABASE INITIALIZATION
-# ==========================================
+# ==================================================
 
+@app.route("/init-db", methods=["POST"])
 def initialize_database():
+
+    # Protect this endpoint with a private setup key.
+    setup_key = os.getenv("SETUP_KEY")
+
+    supplied_key = request.headers.get(
+        "X-Setup-Key", ""
+    )
+
+    if not setup_key or supplied_key != setup_key:
+
+        return error_response(
+            "Unauthorized database initialization",
+            401
+        )
 
     try:
 
         with app.app_context():
 
-            # Verify database connection first.
             with db.engine.connect() as connection:
 
-                connection.execute(
-                    text("SELECT 1")
-                )
+                connection.execute(text("SELECT 1"))
 
-            # Create missing tables.
             db.create_all()
 
-            app.logger.info(
-                "TiDB connected. Database initialized."
-            )
+        app.logger.info(
+            "TiDB tables initialized successfully."
+        )
+
+        return jsonify({
+            "success": True,
+            "message": "Database tables initialized successfully"
+        })
 
     except SQLAlchemyError:
 
@@ -820,18 +947,30 @@ def initialize_database():
             "Database initialization failed"
         )
 
+        return error_response(
+            "Database initialization failed",
+            500
+        )
 
-# ==========================================
-# VERCEL SERVERLESS ENTRY POINT
-# ==========================================
 
-initialize_database()
+# ==================================================
+# VERCEL ENTRY POINT
+# ==================================================
 
+# Vercel detects the Flask application using:
+# app = Flask(__name__)
+#
+# Do not run app.run() on Vercel.
+
+
+# ==================================================
+# LOCAL DEVELOPMENT SERVER
+# ==================================================
 
 if __name__ == "__main__":
 
     app.run(
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=int(os.getenv("PORT", "5000")),
         debug=False
     )
