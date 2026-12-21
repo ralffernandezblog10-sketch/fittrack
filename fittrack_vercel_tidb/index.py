@@ -23,7 +23,9 @@ app.secret_key = os.environ.get(
     "change-this-secret-key-in-vercel"
 )
 
-database_url = os.environ.get("DATABASE_URL", "")
+# TiDB Cloud connection is supplied through Vercel Environment Variables.
+# Local development can use SQLite when DATABASE_URL is not configured.
+database_url = os.environ.get("DATABASE_URL", "").strip()
 
 if database_url.startswith("mysql://"):
     database_url = database_url.replace(
@@ -31,11 +33,17 @@ if database_url.startswith("mysql://"):
     )
 
 if not database_url:
+    if os.environ.get("VERCEL"):
+        raise RuntimeError(
+            "DATABASE_URL is missing. Add your TiDB Cloud connection string "
+            "in Vercel Project Settings > Environment Variables."
+        )
     database_url = "sqlite:///local_dev.db"
 
 connect_args = {}
 
 if database_url.startswith("mysql"):
+    # TiDB Cloud requires TLS. PyMySQL accepts these SSL verification options.
     connect_args = {
         "ssl_verify_cert": True,
         "ssl_verify_identity": True
@@ -47,8 +55,8 @@ app.config.update(
     SQLALCHEMY_ENGINE_OPTIONS={
         "pool_pre_ping": True,
         "pool_recycle": 280,
-        "pool_size": 5,
-        "max_overflow": 2,
+        "pool_size": 2,
+        "max_overflow": 1,
         "connect_args": connect_args
     },
     SESSION_COOKIE_HTTPONLY=True,
