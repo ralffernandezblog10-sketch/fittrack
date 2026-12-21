@@ -1277,7 +1277,6 @@ def server_error(error):
 # ==========================================
 
 if __name__ == "__main__":
-
     initialize_database()
 
     app.run(
@@ -1285,3 +1284,5 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", 5000)),
         debug=False
     )
+else:
+    initialize_database()
